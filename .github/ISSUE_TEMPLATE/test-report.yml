@@ -1,0 +1,58 @@
+name: Test report
+description: Send your Stellite test logs (GOODs, misses, sync problems)
+title: "[Test report] "
+labels: ["test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping! In Stellite click **Settings → Make test report**. It saves
+        `Stellite-test-report-<date>.zip` next to Stellite.exe. Drag that zip into the box below.
+  - type: input
+    id: version
+    attributes:
+      label: Stellite version
+      description: Shown at the top of the app or in the zip's name
+      placeholder: 1.1.8-test
+    validations:
+      required: true
+  - type: dropdown
+    id: instrument
+    attributes:
+      label: Instrument(s)
+      multiple: true
+      options: [Lead, Bass, Drums, Vocals, Pro Lead, Pro Bass]
+    validations:
+      required: true
+  - type: dropdown
+    id: problem
+    attributes:
+      label: What happened?
+      multiple: true
+      options:
+        - GOODs on overdrive
+        - GOODs on normal notes or lifts
+        - Missed notes
+        - Chart stays on "syncing" / lost sync
+        - Song not detected
+        - Error message / Stellite stopped
+        - Everything was perfect (still useful!)
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Screen resolution and the fps Stellite shows while playing
+      placeholder: 1920x1080, 120 fps
+  - type: textarea
+    id: songs
+    attributes:
+      label: Songs and what you noticed
+      description: Which songs, and roughly when it happened (e.g. "Through the Fire and Flames, ~2:30, GOOD right after overdrive")
+  - type: textarea
+    id: files
+    attributes:
+      label: Test report zip and screenshots
+      description: Drag the zip here, plus a screenshot of the results screen of any song that wasn't 100% Perfect.
+    validations:
+      required: true
