@@ -3,6 +3,7 @@
 # Based on Stellite by Jinx (https://github.com/JinxTheCatto/Stellite), AGPL-3.0. Credit to Jinx and
 # Stellite must be kept. Song charts from fnfpaths; chart reading and the in-game timer overlay are
 # Stellite v2's, based on Festival OD Coach by Aknownthreat (GPL-3.0).
+# Modified 2026-10-25: test report button.
 # Copyright (C) 2026 Starborne. Part of a work based on Stellite by Jinx; free software under
 # the terms of the GNU Affero General Public License version 3 (see LICENSE). It comes WITHOUT ANY WARRANTY.
 
@@ -75,6 +76,9 @@ class Api:
 
     def set_setting(self, name, value):
         return self._p.set_setting(str(name), value)
+
+    def make_report(self):
+        return self._p.make_report()
 
     def get_about(self):
         text = ""

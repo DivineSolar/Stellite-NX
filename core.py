@@ -3,6 +3,8 @@
 # Based on Stellite by Jinx (https://github.com/JinxTheCatto/Stellite), AGPL-3.0.
 # Modified 2026-10-18: one engine class with song charts, automatic song detection, instrument and
 # overdrive hotkeys, so a GUI can drive it.
+# Modified 2026-10-25: test logging (testlog.py) for test builds.
+# Modified 2026-11-22: Sync on GO during a song finds the song's place instead of restarting the chart there.
 # Copyright (C) Jinx (jinxthecat_) and the Stellite contributors. Changes for Stellite NX (C) 2026 Starborne.
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU Affero General Public License version 3 (see LICENSE). It comes WITHOUT ANY WARRANTY.
@@ -30,10 +32,12 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
     RES_DIR = APP_DIR
 
-VERSION = "1.0.0"
+VERSION = "1.1.8-test"
+# Test builds log every song for testers (Settings > Test logging, on by default) and can zip the logs into a report.
+TEST_BUILD = True
 # Where people can get this version's source code. Put the link of your release (or GitHub fork) here
 # before building a release; the About screen shows it. The source zip ships next to the exe as well.
-SOURCE_URL = "https://github.com/daxlagan-debug/Stellite-NX"
+SOURCE_URL = "https://github.com/DivineSolar/Stellite-NX"
 UPSTREAM_URL = "https://github.com/JinxTheCatto/Stellite"
 
 INSTRUMENTS = ["lead", "bass", "drums", "vocals", "pro_lead", "pro_bass"]
@@ -129,6 +133,9 @@ class Stellite:
         with self.lock:
             self.log_seq += 1
             self.logs.append((self.log_seq, time.strftime("%H:%M:%S"), text))
+        tl = getattr(self, "testlog", None)
+        if tl is not None and tl.active:
+            tl.event(clock(), "feed", text)
         if self.console:
             print("\n" + text)
 
@@ -237,18 +244,23 @@ class Stellite:
         if gen is not None and gen != self.load_gen:
             return  # a newer song or instrument was asked for while this one loaded
         from chartassist import ChartAssist
-        sync = self.charts.ChartSync(chart, self.cfg["charts"]["sync_tolerance_ms"] / 1000.0)
+        timing = self.charts.load_timing(chart)
+        sync = self.charts.ChartSync(chart, self.cfg["charts"]["sync_tolerance_ms"] / 1000.0, timing)
         sync.resume(clock())
         assist = ChartAssist(chart, sync, self.cfg)
         with self.lock:
+            old_chart, old_sync = self.chart, self.sync
             self.song, self.chart, self.sync, self.assist = song, chart, sync, assist
             self.loading = ""
             if self.planner is not None and getattr(self, "lanes_now", 5) == 5:
                 self.planner.assist = assist
+        self._learn_timing(old_chart, old_sync)
         sus = sum(1 for n in chart["notes"] if n[2] > 0)
+        plays = self.charts.timing_plays(chart) if timing else 0
         self.log(f"{'Detected' if source == 'auto' else 'Loaded'}: {song['name']} - "
                  f"{INSTRUMENT_NAMES[instrument]} Expert ({len(chart['notes'])} notes, {sus} sustains) "
-                 f"in {(time.perf_counter() - t0) * 1000:.0f} ms")
+                 f"in {(time.perf_counter() - t0) * 1000:.0f} ms"
+                 + (f", timing learned from {plays} play{'s' if plays != 1 else ''}" if plays else ""))
         threading.Thread(target=self._after_load, args=(song, instrument, chart.get("from_saved")),
                          daemon=True, name="chart-prefetch").start()
 
@@ -367,10 +379,20 @@ class Stellite:
     def sync_on_go(self):
         if self.sync is None:
             return
+        now = clock()
         if self.sync.locked and not self.sync.manual:
             self.note("already synced")
+        elif now - self.sync.last_sighting < 3.0:
+            # Notes are on the highway, so the song is already playing: starting the chart from zero now
+            # would put it far off (or lock it a few bars wrong, with overdrive in the wrong places).
+            # Leave the search near where the song was to it, or start one over the whole chart.
+            if self.sync.locked:
+                self.sync.find_anywhere()
+            self.note("only works on the GO")
+            self.log("Sync on GO only works when pressed on the GO. The song is already playing, so Stellite "
+                     "keeps looking for its place from the notes on screen")
         else:
-            self.sync.start_now(clock())
+            self.sync.start_now(now)
             self.note("synced on GO")
             self.log("Synced on GO")
 
@@ -545,6 +567,9 @@ class Stellite:
         elif name == "prepare_all":
             c["prepare_all"] = bool(value)
             self.log("Getting all charts ready ahead of time: " + ("on" if value else "off"))
+        elif name == "test_log":
+            self.cfg.setdefault("debug", {})["test_log"] = bool(value)
+            self.log("Test logging: " + ("on, every song is saved in testlogs" if value else "off"))
         elif name == "detect_every_s":
             c["detect_every_s"] = round(max(0.25, min(5.0, float(value))), 2)
             if self.detector is not None:
@@ -565,7 +590,37 @@ class Stellite:
                 "detect_every_s": float(c.get("detect_every_s", 0.25)),
                 "detect_read_ms": round(self.detector.read_ms) if self.detector is not None else 0,
                 "prepare_all": bool(c.get("prepare_all", True)),
+                "test_build": TEST_BUILD, "test_log": self._test_logging(),
+                "test_logs": self._test_log_count(),
                 "prep_done": getattr(self, "prep", (0, 0))[0], "prep_total": getattr(self, "prep", (0, 0))[1]}
+
+    def _test_logging(self) -> bool:
+        return bool(self.cfg.get("debug", {}).get("test_log", TEST_BUILD))
+
+    def _test_log_count(self) -> int:
+        try:
+            return len(os.listdir(os.path.join(APP_DIR, "testlogs")))
+        except OSError:
+            return 0
+
+    def make_report(self):
+        from testlog import make_report
+        try:
+            path = make_report(APP_DIR)
+        except Exception as e:
+            return self._result(f"Could not make the test report ({e})")
+        if path is None:
+            return self._result("No test logs yet: play a song with Test logging on first")
+        mb = os.path.getsize(path) / 1e6
+        self.log(f"Test report saved: {os.path.basename(path)} ({mb:.1f} MB). Send that file")
+        try:
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", path])
+        except Exception:
+            pass
+        r = self._result()
+        r["report"] = os.path.basename(path)
+        return r
 
     def set_option(self, section: str, name: str, value):
         self.cfg.setdefault(section, {})[name] = value
@@ -666,11 +721,36 @@ class Stellite:
             try:
                 self.run()
             except Exception as e:
-                self.error = f"{type(e).__name__}: {e}"
-                self.log("Stopped by an error: " + self.error)
-                self.log(traceback.format_exc(limit=3))
+                if type(e).__name__ == "CaptureUnavailable":
+                    self.error = str(e)  # a plain explanation with the fix, no traceback
+                    self.log("Can't read the screen: " + self.error)
+                else:
+                    self.error = f"{type(e).__name__}: {e}"
+                    self.log("Stopped by an error: " + self.error)
+                    self.log(traceback.format_exc(limit=3))
             if not self._restart:
                 break
+
+    def _test_meta(self, song_name, sw, sh, lanes, keys):
+        chart = self.chart or {}
+        c = self.cfg["charts"]
+        return {"song": song_name, "instrument": c.get("instrument", ""), "chart_image": chart.get("image", ""),
+                "chart_sha1": chart.get("sha1", ""), "screen": f"{sw}x{sh}", "lanes": lanes, "keys": list(keys),
+                "overdrive_key": c.get("overdrive_key", "space"), "use_overdrive": bool(c.get("use_overdrive")),
+                "fill_in": bool(c.get("fill_in", True)), "overdrive_offset_ms": c.get("overdrive_offset_ms", 0.0),
+                "timing": dict(self.cfg["timing"]), "capture_fps": round(self.fps, 1)}
+
+    def _stop_test_log(self, tlog, sched, keys):
+        try:
+            res = tlog.stop(sched.trace, keys, {"capture_fps_end": round(self.fps, 1),
+                                                "offset_ms_end": self.cfg["timing"]["offset_ms"]})
+        except Exception as e:
+            self.log(f"Could not save the test log ({e})")
+            return
+        if res:
+            folder, goods = res
+            self.log(f"Test log saved: testlogs/{os.path.basename(folder)}"
+                     + (f" ({goods} GOOD{'s' if goods != 1 else ''} seen, clips in goods/)" if goods else " (no GOODs seen)"))
 
     def run(self):
         import winio
@@ -714,6 +794,9 @@ class Stellite:
         lab = (max(0, jb[0] - ul), max(0, jb[1] - ut), min(ur, jb[2]) - ul, min(ub, jb[3]) - ut)
         cap = winio.Capture(cam, (ul, ut, ur, ub), clock)
         video = DebugVideo()
+        from testlog import TestLog
+        self.testlog = tlog = TestLog(APP_DIR, RES_DIR, VERSION, sh)
+        tlog_song, tlog_idle, tlog_sync = None, 0.0, 0.0
         self._overlay_dirty = True
         play = "Caps Lock = play" if self._caps_play() else f"{key_label(self._play_key())} = play / pause"
         self.log(f"Screen {sw}x{sh}, {lanes} lanes, keys {' '.join(key_label(k) for k in keys)}. {play}")
@@ -794,7 +877,7 @@ class Stellite:
                             self.log(f"Debug video saved: snapshots/{os.path.basename(video.path)}")
                         else:
                             video.start(os.path.join(snaps, time.strftime("video_%Y%m%d-%H%M%S.mp4")),
-                                        float(cfg["debug"].get("video_fps", 60)), clock())
+                                        float(cfg["debug"].get("video_fps", 60)), clock(), sh)
                             self.log("Debug video recording... press again to stop")
                     elif action == "record" and rec_frames is None:
                         rec_frames, rec_until = [], clock() + float(cfg["debug"]["record_seconds"])
@@ -829,6 +912,23 @@ class Stellite:
                     if clock() >= rec_until:
                         _save_recording(rec_frames, cfg, sw, sh)
                         rec_frames = None
+                if self._test_logging() or tlog.active:
+                    song_name = (self.chart or {}).get("name") or (self.song or {}).get("name") or ""
+                    if tlog.active and (not self._test_logging() or song_name != tlog_song
+                                        or (not self.active and t - tlog_idle > 4.0)):
+                        self._stop_test_log(tlog, sched, keys)
+                    if self.active:
+                        tlog_idle = t
+                        if not tlog.active and self._test_logging():
+                            tlog_song = song_name
+                            tlog.start(t, self._test_meta(song_name, sw, sh, lanes, keys))
+                    if tlog.active:
+                        tlog.frame(t, frame, np.ascontiguousarray(full[lab[1]:lab[3], lab[0]:lab[2]]), self.active)
+                        if t - tlog_sync >= 0.5:
+                            tlog_sync = t
+                            sy = self.sync
+                            if sy is not None and sy.locked:
+                                tlog.event(t, "sync", f"song_time={sy.song_time(t):.4f}")
                 if video.active and video.due(t):
                     img = planner.draw(frame, t, keys=keys,
                                        extra=[f"t={t - video.t0:7.3f}s  {'PLAYING' if self.active else 'paused'}  fps {self.fps:.0f}"])
@@ -854,18 +954,20 @@ class Stellite:
                     self._console_status()
         finally:
             self.running = False
+            if tlog.active:
+                self._stop_test_log(tlog, sched, keys)
             if video.active:
                 video.stop(sched.trace, keys)
                 self.log(f"Debug video saved: snapshots/{os.path.basename(video.path)}")
             sched.stop()
-            if self.od_release is not None and self.od_kb is not None:
-                self.od_kb.send([(0, False)])
             self._set_timer_overlay(False)
             self.active = False
             self.ready = False
             cap.stop()
             winio.teardown_process()
             cv2.destroyAllWindows()
+            if not self._restart:
+                self._learn_timing(self.chart, self.sync)
             self.log("Stopped. All keys released.")
 
     def _send(self, actions):
@@ -904,26 +1006,51 @@ class Stellite:
                          f"offset {s['offset_ms']:+.0f} ms   ")
         sys.stdout.flush()
 
+    def _learn_timing(self, chart, sync):
+        """Keep what this play showed about the chart's timing, so the next play of it is tight from
+        the first note (fnfpaths' tempos are rounded to whole bpm, so every chart drifts a bit)."""
+        if chart is None or sync is None or not chart.get("sha1"):
+            return
+        try:
+            learned = sync.learned_timing(self.charts.load_timing(chart))
+            if learned:
+                plays = self.charts.timing_plays(chart) + 1
+                if self.charts.save_timing(chart, learned, plays):
+                    self.log(f"Saved how {chart['name']} lines up, for next time ({plays} play{'s' if plays != 1 else ''})")
+                sync.forget_play()
+                sync.set_timing(learned)
+        except Exception as e:
+            self.log(f"Could not save the chart timing ({e})")
+
     def _tick(self, now, active):
         sync, assist, chart = self.sync, self.assist, self.chart
         if sync is not None:
             if sync.try_lock(now):
                 self.log(f"Chart synced: {chart['name']} at {self._clock(sync.song_time(now))}")
             m = sync.check(now, active)
-            if m:
+            if m == "Song finished":
+                self.log(f"Chart: {chart['name']} finished")
+                threading.Thread(target=self._learn_timing, args=(chart, sync), daemon=True).start()
+            elif m:
                 self.log(f"Chart: {m}. The screen keeps playing and the chart lines up again by itself")
             if self.cfg["charts"].get("use_overdrive") and active:
                 if self.od_kb is None:
                     import winio
                     self.od_kb = winio.Keyboard([self.cfg["charts"].get("overdrive_key", "space")])
                 off = (self.cfg["timing"]["offset_ms"] + self.cfg["charts"].get("overdrive_offset_ms", 0.0)) / 1000.0
-                if assist.overdrive_due(now, off) is not None:
-                    self.od_kb.send([(0, True)])
-                    self.od_release = now + 0.05
-                    self.log("Overdrive!")
-        if self.od_release is not None and now >= self.od_release:
-            self.od_kb.send([(0, False)])
-            self.od_release = None
+                win = assist.overdrive_window(now, off)
+                if win is not None and self.sched is not None:
+                    i, lo, hi = win
+                    # pressed on the first overdrive note itself (see KeyScheduler.plan_extra)
+                    kb = self.od_kb
+                    shift = self.cfg["charts"].get("overdrive_offset_ms", 0.0) / 1000.0
+                    if self.sched.plan_extra(lo, hi, lambda down: kb.send([(0, down)]), tag=i, shift=shift):
+                        labels = chart.get("overdrive_labels", [])
+                        self.log(f"Overdrive {labels[i] if i < len(labels) else i + 1} "
+                                 f"(window {1000 * (hi - lo):.0f} ms)")
+                        tl = getattr(self, "testlog", None)
+                        if tl is not None and tl.active:
+                            tl.event(now, "od_plan", f"i={i} lo={lo - tl.t0:.4f} hi={hi - tl.t0:.4f}")
         if self.timer_overlay is not None and now - self.last_overlay > 0.05:
             self.last_overlay = now
             big, small, color, big_color = self._overlay_text(now, active)

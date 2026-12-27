@@ -6,6 +6,7 @@
 # Modified 2026-10-18: merged with Stellite v2 (song charts from fnfpaths, chart sync, song picker,
 # song timer overlay, overdrive path). charts.py and overlay.py are Stellite v2's, based on
 # Festival OD Coach by Aknownthreat (GPL-3.0).
+# Modified 2026-10-25: debug video PERFECT / GOOD scores work on any screen size.
 #
 # Usage:
 #   python bot.py                       play (Caps Lock on = playing)
@@ -263,9 +264,14 @@ class DebugVideo:
         self._last = 0.0
         self._frames = []
 
-    def start(self, path, fps, t0):
+    def start(self, path, fps, t0, screen_h=1440):
         import queue
+        from testlog import Judge
         self.path, self.fps, self.t0 = path, fps, t0
+        # the game's PERFECT / GOOD label, scored on every frame so a run can be checked from the CSV alone
+        # (scaled to the 1440p size the templates come from, so it works on any screen size)
+        self._judge = Judge(RES)
+        self._screen_h = screen_h
         self._q = queue.Queue(maxsize=240)
         self._frames = []
         self._last = 0.0
@@ -286,7 +292,7 @@ class DebugVideo:
             f = 1400 / canvas.shape[1]
             canvas = cv2.resize(canvas, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
         try:
-            self._q.put_nowait((canvas, t))
+            self._q.put_nowait((canvas, t, cv2.cvtColor(label, cv2.COLOR_BGR2GRAY) if label.ndim == 3 else label))
         except Exception:
             pass  # writer is behind: drop this frame rather than slow the bot down
 
@@ -297,13 +303,14 @@ class DebugVideo:
             item = self._q.get()
             if item is None:
                 break
-            canvas, t = item
+            canvas, t, label = item
             if writer is None:
                 h, w = canvas.shape[:2]
                 writer = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (w - w % 2, h - h % 2))
             h, w = canvas.shape[:2]
             writer.write(canvas[:h - h % 2, :w - w % 2])
-            self._frames.append((idx, t - self.t0))
+            scores = list(self._judge.scores(self._judge.normalize(label, self._screen_h)))
+            self._frames.append((idx, t - self.t0, scores))
             idx += 1
         if writer is not None:
             writer.release()
@@ -316,11 +323,12 @@ class DebugVideo:
             f.write("time_s,key,action,reason\n")
             for t, lane, down, why in list(trace):
                 if t >= self.t0:
-                    f.write(f"{t - self.t0:.4f},{keys[lane]},{'down' if down else 'up'},{why}\n")
+                    f.write(f"{t - self.t0:.4f},{keys[lane] if lane >= 0 else 'overdrive'},{'down' if down else 'up'},{why}\n")
         with open(self.path[:-4] + "_frames.csv", "w") as f:
-            f.write("frame,time_s\n")
-            for i, t in self._frames:
-                f.write(f"{i},{t:.4f}\n")
+            f.write("frame,time_s,perfect,good\n")
+            for i, t, sc in self._frames:
+                p, g = (sc + [0.0, 0.0])[:2]
+                f.write(f"{i},{t:.4f},{p:.3f},{g:.3f}\n")
 
 
 def _save_recording(rec, cfg, sw, sh):

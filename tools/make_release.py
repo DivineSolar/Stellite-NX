@@ -18,9 +18,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # everything that is part of the program or of building it (no personal config, downloads or recordings)
 SOURCE_FILES = [
-    "app.py", "bot.py", "core.py", "engine.py", "charts.py", "chartassist.py", "songdetect.py", "overlay.py", "winio.py",
+    "app.py", "bot.py", "core.py", "engine.py", "charts.py", "chartassist.py", "songdetect.py", "overlay.py", "winio.py", "testlog.py",
     "requirements.txt", "setup.bat", "start.bat", "start_app.bat", "build_exe.bat", "make_release.bat",
-    "README.md", "LICENSE", "NOTICE.md", "CHANGES.md", ".gitignore", "tools/make_release.py",
+    "README.md", "TESTING.md", "LICENSE", "NOTICE.md", "CHANGES.md", ".gitignore", "tools/make_release.py",
 ]
 SOURCE_DIRS = ["assets", "ui"]
 
@@ -143,7 +143,7 @@ def main():
     win = os.path.join(out, f"{name}-windows.zip")
     with zipfile.ZipFile(win, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(exe, f"{name}/Stellite.exe")
-        for f in ("LICENSE", "NOTICE.md", "CHANGES.md", "README.md"):
+        for f in ("LICENSE", "NOTICE.md", "CHANGES.md", "README.md") + (("TESTING.md",) if "test" in v else ()):
             z.write(os.path.join(ROOT, f), f"{name}/{f}")
         z.writestr(f"{name}/THIRD_PARTY_LICENSES.txt", third_party_licenses())
         z.write(src, f"{name}/{os.path.basename(src)}")

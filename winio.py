@@ -5,6 +5,7 @@
 # - GetAsyncKeyState hotkeys (no global keyboard hook needed)
 # - 1 ms system timer resolution + high process priority for steady timing
 # - Screen capture thread on top of bettercam that timestamps every new frame itself
+#   (Modified 2026-11-15: tries every graphics adapter, clear message when Windows refuses the capture)
 # Copyright (C) Jinx (jinxthecat_) and the Stellite contributors. Changes for Stellite NX (C) 2026 Starborne.
 # This program is free software: you can redistribute it and/or modify it under the
 # terms of the GNU Affero General Public License version 3 (see LICENSE). It comes WITHOUT ANY WARRANTY.
@@ -157,12 +158,49 @@ def teardown_process():
         pass
 
 
+class CaptureUnavailable(RuntimeError):
+    pass
+
+
+CAPTURE_HELP = (
+    "Windows won't let Stellite copy the screen (DXGI_ERROR_UNSUPPORTED). This happens on PCs with two "
+    "graphics chips (most gaming laptops) when Stellite runs on a different one than the screen. Fix: Windows "
+    "Settings > System > Display > Graphics, add Stellite.exe, set it to Power saving (or, if it already is, to "
+    "High performance), then restart Stellite. Remote Desktop and virtual machines can't be read either.")
+
+
+def _screens(bettercam):
+    """Every (graphics adapter, its screen) pair, the first adapter's screens first, so screen numbers stay
+    the same as before on PCs with one graphics card."""
+    pairs = []
+    try:
+        factory = getattr(bettercam, "__factory")
+        for dev, outs in enumerate(factory.outputs):
+            pairs += [(dev, out) for out in range(len(outs))]
+    except Exception:
+        pass
+    return pairs
+
+
 def screen_size(monitor: int = 0):
     import bettercam
 
-    cam = bettercam.create(output_idx=monitor, output_color="GRAY")
-    w, h = cam.width, cam.height
-    return cam, w, h
+    pairs = _screens(bettercam)
+    first = pairs[monitor] if monitor < len(pairs) else (0, monitor)
+    tries = [first] + [p for p in pairs if p != first and p[1] == first[1]] + [(0, monitor)]
+    errors = []
+    for dev, out in dict.fromkeys(tries):
+        try:
+            cam = bettercam.create(device_idx=dev, output_idx=out, output_color="GRAY")
+        except Exception as e:
+            errors.append(e)
+            continue
+        if cam is not None:
+            return cam, cam.width, cam.height
+    unsupported = any("2005270524" in str(e) or "887A0004" in str(e).upper() for e in errors)
+    if unsupported:
+        raise CaptureUnavailable(CAPTURE_HELP)
+    raise errors[0] if errors else CaptureUnavailable("No screen found to read")
 
 
 class Capture:

@@ -256,6 +256,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .screens .seg { padding: 6px 14px; font-size: 15px; flex: none; }
 .reset { margin-top: 18px; padding: 8px 18px; border: 0; background: rgba(255,61,120,.14); color: #ffb3d1; clip-path: var(--slant); font: 700 14px var(--display); }
 .reset:hover { background: rgba(255,61,120,.26); }
+.set .report { padding: 7px 14px; border: 0; background: rgba(140,110,255,.22); clip-path: var(--slant); font: 700 14px var(--display); white-space: nowrap; }
+.set .report:hover { background: rgba(140,110,255,.36); }
 
 .error { color: #ffd0e0; background: rgba(255,61,120,.18); padding: 8px 12px; margin: 0 22px 8px; display: none; }
 .error.show { display: block; }
@@ -424,6 +426,14 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
       <div class="set">
         <div class="lbl">Get every chart ready ahead of time<small id="prepHelp">Downloads and reads the charts for your instrument once, in the background, so detected songs load instantly.</small></div>
         <button class="switch" id="optPrep" aria-label="Get every chart ready ahead of time"></button>
+      </div>
+      <div class="set" id="testRow" hidden>
+        <div class="lbl">Test logging<small>Saves a small log of every song in the testlogs folder (key presses, every PERFECT / GOOD, short clips of each GOOD).</small></div>
+        <button class="switch" id="optTest" aria-label="Test logging"></button>
+      </div>
+      <div class="set" id="reportRow" hidden>
+        <div class="lbl">Test report<small id="reportHelp">Zips every test log into one file next to Stellite.exe, ready to send.</small></div>
+        <button class="report" id="makeReport">Make test report</button>
       </div>
       <div class="set">
         <div class="lbl">Fortnite is on<small>The screen Stellite reads notes from.</small></div>
@@ -693,6 +703,10 @@ function renderSheet(force) {
   $("optOverlay").classList.toggle("on", C.show_overlay);
   $("optFill").classList.toggle("on", C.fill_in);
   $("optPrep").classList.toggle("on", C.prepare_all);
+  $("testRow").hidden = !C.test_build && !C.test_log;
+  $("reportRow").hidden = !C.test_build && !C.test_logs;
+  $("optTest").classList.toggle("on", !!C.test_log);
+  $("reportHelp").textContent = C.test_logs ? `Zips the ${C.test_logs} song log${C.test_logs === 1 ? "" : "s"} in testlogs into one file next to Stellite.exe, ready to send.` : "No song logs yet. Play a song with Test logging on first.";
   $("prepHelp").textContent = "Downloads and reads the charts for your instrument once, in the background, so detected songs load instantly."
     + (C.prep_total ? (C.prep_done >= C.prep_total ? ` All ${C.prep_total} are ready.` : ` ${C.prep_done} of ${C.prep_total} ready${C.prepare_all ? " (pauses while you play)" : ""}.`) : "");
   $("odOff").textContent = (C.overdrive_offset_ms > 0 ? "+" : "") + C.overdrive_offset_ms + " ms";
@@ -746,6 +760,12 @@ $("resetKeys").addEventListener("click", () => api && apply(api.reset_keys(), "A
 $("optOverlay").addEventListener("click", () => api && apply(api.set_setting("show_overlay", !S.controls.show_overlay)));
 $("optFill").addEventListener("click", () => api && apply(api.set_setting("fill_in", !S.controls.fill_in)));
 $("optPrep").addEventListener("click", () => api && apply(api.set_setting("prepare_all", !S.controls.prepare_all)));
+$("optTest").addEventListener("click", () => api && apply(api.set_setting("test_log", !S.controls.test_log)));
+$("makeReport").addEventListener("click", async () => {
+  if (!api) return;
+  const r = await api.make_report();
+  apply(Promise.resolve(r), r && r.report ? `Saved ${r.report} next to Stellite.exe` : "");
+});
 document.querySelectorAll("[data-odoff]").forEach((b) => b.addEventListener("click", () => api && apply(api.set_setting("overdrive_offset_ms", S.controls.overdrive_offset_ms + +b.dataset.odoff))));
 document.querySelectorAll("[data-every]").forEach((b) => b.addEventListener("click", () => api && apply(api.set_setting("detect_every_s", S.controls.detect_every_s + +b.dataset.every))));
 $("screens").addEventListener("click", (e) => { const b = e.target.closest("[data-mon]"); if (b && api) apply(api.set_monitor(+b.dataset.mon), `Reading screen ${+b.dataset.mon + 1}. The note reader restarted`); });

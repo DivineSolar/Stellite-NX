@@ -177,6 +177,41 @@ def grab_screen():
     return image
 
 
+# Text readers for scripts that can't read song titles (Latin letters): never picked
+_NON_LATIN = ("ja", "zh", "ko", "ru", "uk", "bg", "sr-cyrl", "el", "ar", "he", "hi", "th", "fa", "ur")
+_ocr_lang = None
+
+
+def _installed_ocr_languages():
+    import winocr
+    engine = getattr(winocr, "OcrEngine", None)
+    if engine is None:
+        for mod in ("winrt.windows.media.ocr", "winsdk.windows.media.ocr"):
+            try:
+                engine = __import__(mod, fromlist=["OcrEngine"]).OcrEngine
+                break
+            except Exception:
+                continue
+    if engine is None:
+        return []
+    return [str(lang.language_tag) for lang in engine.available_recognizer_languages]
+
+
+def ocr_language() -> str:
+    """English if Windows has its text reader, else any installed Latin-script one (song titles are in Latin
+    letters, so a Turkish, Spanish, German... reader reads them too)."""
+    global _ocr_lang
+    if _ocr_lang is None:
+        try:
+            tags = _installed_ocr_languages()
+        except Exception:
+            tags = []
+        english = [t for t in tags if t.lower().startswith("en")]
+        latin = [t for t in tags if not t.lower().startswith(_NON_LATIN)]
+        _ocr_lang = (english or latin or tags or ["en"])[0]
+    return _ocr_lang
+
+
 def read_screen():
     """[(text, x, y, w, h)] for every line of text on screen, in screen pixels."""
     import cv2
@@ -185,7 +220,7 @@ def read_screen():
     scale = min(1.0, 1920 / image.shape[1])  # Windows OCR has a size limit, 1080p width reads fine
     if scale < 1.0:
         image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    result = winocr.recognize_cv2_sync(image, "en")
+    result = winocr.recognize_cv2_sync(image, ocr_language())
     lines = []
     for line in result.get("lines", []) or []:
         words = line.get("words", []) or []
@@ -224,6 +259,10 @@ class AutoSongDetector:
         except Exception:
             self.log("Song auto detection needs winocr (run setup.bat again). Use the song search until then")
             return False
+        lang = ocr_language()
+        if not lang.lower().startswith("en"):
+            self.log(f"Song detection reads the screen in '{lang}' (Windows has no English text reader here). "
+                     "If songs aren't found, add English under Windows Settings > Time & language > Language")
         self.thread.start()
         return True
 
@@ -243,7 +282,12 @@ class AutoSongDetector:
             except Exception as e:
                 failures += 1
                 if failures == 3:
-                    self.log(f"Song auto detection is not working ({str(e)}). Use the song search instead")
+                    if "Language.OCR" in str(e) or "not supported" in str(e):
+                        self.log("Song auto detection needs a Windows text reader: Windows Settings > Time & "
+                                 "language > Language > Add a language > English (United States), then restart "
+                                 "Stellite. Use the song search until then")
+                    else:
+                        self.log(f"Song auto detection is not working ({str(e)}). Use the song search instead")
                 time.sleep(1.0)
                 continue
             took = time.perf_counter() - t0

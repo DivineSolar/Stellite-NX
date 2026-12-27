@@ -4,6 +4,10 @@
 # https://github.com/Aknownthreat/-fortnite-festival-overdrive-timer
 # Modified 2026-10-18 for Stellite NX: saved path images are used right away (and refreshed in the background),
 # read charts are kept next to them, and reading happens in a separate process so playing never waits on it.
+# Modified 2026-10-19 for Stellite NX: ChartSync rewritten (local fit that follows CHOpt's rounded tempos,
+# faster lock at the song start, small-shift recovery, re-locking near where it was, and per-chart timing
+# learned from earlier plays).
+# Modified 2026-11-22 for Stellite NX: "Sync on GO" pressed mid-song looks for the song's place instead.
 # Song charts and overdrive in Stellite: Jinx (jinxthecat_) and theyhating. Changes for Stellite NX (C) 2026 Starborne.
 # Part of Stellite NX, a modified version of Stellite by Jinx (https://github.com/JinxTheCatto/Stellite), distributed under the GNU Affero General Public License
 # version 3 (see LICENSE); this file's GPL-3.0 parts are combined under GPL-3.0 section 13. WITHOUT ANY WARRANTY.
@@ -516,6 +520,37 @@ def refresh_png(image_name):
     return True
 
 
+def load_timing(chart):
+    """What earlier plays learned about this chart's timing ([(song time, correction)]), or None."""
+    try:
+        with open(_cache_paths(chart["image"])[0][:-4] + ".timing.json", "r") as file:
+            data = json.load(file)
+        if data.get("sha1") == chart.get("sha1"):
+            return data["timing"]
+    except Exception:
+        pass
+    return None
+
+
+def save_timing(chart, timing, plays):
+    try:
+        path = _cache_paths(chart["image"])[0][:-4] + ".timing.json"
+        os.makedirs(CHARTS_FOLDER, exist_ok=True)
+        _write(path, {"sha1": chart.get("sha1"), "plays": plays, "timing": timing}, "w")
+        return True
+    except Exception:
+        return False
+
+
+def timing_plays(chart):
+    try:
+        with open(_cache_paths(chart["image"])[0][:-4] + ".timing.json", "r") as file:
+            data = json.load(file)
+        return int(data.get("plays", 0)) if data.get("sha1") == chart.get("sha1") else 0
+    except Exception:
+        return 0
+
+
 def is_ready(song, instrument):
     """True if this chart is saved and already read (loads instantly)."""
     try:
@@ -534,6 +569,8 @@ def load_chart(song, instrument, lengths = None, prefer_saved = False):
     chart["overdrive"] = [tuple(o) for o in chart["overdrive"]]
     chart["tempos"] = [tuple(t) for t in chart.get("tempos", [])]
     chart["from_saved"] = saved
+    chart["image"] = image_name
+    chart["sha1"] = hashlib.sha1(png).hexdigest()
     chart["name"] = song["name"]
     chart["instrument"] = instrument
     chart["path"] = song["paths"][instrument]["path"]
@@ -695,38 +732,83 @@ def prompt_instrument(song, default):
 # Once it is locked the chart does the playing and every note seen on screen just keeps the clock lined up
 
 class ChartSync:
-    def __init__(self, chart, tolerance = 0.05):
+    """Lines the chart up with the notes the screen sees.
+
+    wall clock = offset + song time + slope * (song time - reference) + timing(song time)
+
+    - offset/slope come from a local fit over the most recent notes (a few seconds of song), so the
+      chart follows the song even where CHOpt's whole-number tempos make it run slowly ahead or behind,
+      and it starts over at every tempo change instead of carrying an old slope into a new section
+    - timing(s) is what was learned about this exact chart on earlier plays (saved per chart), so a
+      song that was played before is tight from its first note
+    - when the screen stops agreeing, it first looks for a small shift that fits again (a skipped
+      frame, a lag spike) before giving up the lock, and looks again close to where it was
+    """
+
+    WINDOW = 6.0       # song seconds of notes used for the local fit
+    TAU = 3.0          # newer notes count more
+    MAX_SLOPE = 0.008  # whole-number tempos are off by under half a bpm: well below 1%
+
+    def __init__(self, chart, tolerance = 0.05, timing = None):
         self.tolerance = tolerance
         self.end = chart["end"]
-        # padded so the nearest note lookup never runs off either end
         self.lane_times = []
         for lane in range(5):
             times = sorted(time for time, note_lane, length in chart["notes"] if note_lane == lane)
             self.lane_times.append(np.array([-1e9] + times + [1e9]))
         self.note_times = np.array(sorted(set(time for time, lane, length in chart["notes"])))
+        self.breaks = self._tempo_breaks(chart.get("tempos") or [])
+        self.set_timing(timing)
         self.mutex = threading.RLock()
         self.version = 0
         self.active_since = 0.0
+        # matches of the current lock and of the longest one so far, for learning this chart's timing
+        # (a pause, restart or lag spike moves the whole clock, so stretches are kept apart)
+        self.segment, self.best_segment = [], []
         self.reset()
+
+    @staticmethod
+    def _tempo_breaks(tempos):
+        """Song seconds where the tempo changes (CHOpt beat positions turned into time)."""
+        if len(tempos) < 2:
+            return []
+        out, total = [], 0.0
+        for i in range(1, len(tempos)):
+            beat, bpm = tempos[i - 1]
+            total += (tempos[i][0] - beat) * 60.0 / bpm
+            out.append(total)
+        return out
+
+    def set_timing(self, timing):
+        """timing: [(song time, correction)] learned before, or None."""
+        if timing and len(timing) >= 2:
+            self.timing_s = np.array([p[0] for p in timing], dtype=np.float64)
+            self.timing_c = np.array([p[1] for p in timing], dtype=np.float64)
+        else:
+            self.timing_s = self.timing_c = None
+
+    def timing(self, s):
+        if self.timing_s is None:
+            return 0.0
+        return float(np.interp(s, self.timing_s, self.timing_c))
 
     def reset(self, expect = "start"):
         with self.mutex:
             self.sightings = deque(maxlen=40)
-            self.matches = deque(maxlen=32)
-            self.recent = deque(maxlen=10)
+            self.matches = deque(maxlen=200)
+            self.recent = deque(maxlen=12)
             self.last_matched = [None] * 5
             self.last_sighting = 0.0
-            self.history = [] # first few sightings since the last reset
+            self.history = []
             self.tried = 0
             self.locked = False
             self.manual = False
-            self.model = (0.0, 0.0, 0.0) # offset, drift, reference
-            # where the first note seen could be in the song (low, high, closest to), songs repeat a lot so this keeps it from locking onto the wrong chorus
+            self.misses_since = None
+            self.model = (0.0, 0.0, 0.0)
             self.expect = [self.song_start()] if expect == "start" else (expect or [])
             self.version += 1
 
     def song_start(self):
-        # None means take the earliest spot
         return (-1e9, self.note_times[0] + 20, None)
 
     def unlock(self, keep_sightings = False, expect = None):
@@ -736,18 +818,19 @@ class ChartSync:
             self.sightings.extend(sightings)
             self.history = [seen for seen, lane in sightings]
 
-    # wall clock = offset + song time + drift * (song time - reference)
-    # drift is there because CHOpt rounds the tempo markers to whole bpm, so the chart slowly runs ahead or behind the song
     def wall_time(self, song_time):
-        offset, drift, reference = self.model
-        return offset + song_time + drift * (song_time - reference)
+        offset, slope, reference = self.model
+        return offset + song_time + slope * (song_time - reference) + self.timing(song_time)
 
     def song_time(self, now):
-        offset, drift, reference = self.model
-        return (now - offset + drift * reference) / (1 + drift)
+        offset, slope, reference = self.model
+        s = (now - offset + slope * reference) / (1 + slope)
+        if self.timing_s is not None:
+            for _ in range(3):
+                s = (now - offset + slope * reference - self.timing(s)) / (1 + slope)
+        return s
 
     def start_now(self, now):
-        # manual sync, press on GO. song time 0 is now
         with self.mutex:
             self.reset()
             self.model = (now, 0.0, 0.0)
@@ -755,8 +838,19 @@ class ChartSync:
             self.manual = True
             self.active_since = now
 
+    def find_anywhere(self):
+        """Look for where the song is from the notes just seen, anywhere in the chart (not near a spot
+        a broken sync points at)."""
+        self.unlock(keep_sightings=True, expect=[])
+
     def resume(self, now):
         self.active_since = now
+
+    def _nearest(self, lane, wall):
+        times = self.lane_times[lane]
+        guess = self.song_time(wall)
+        index = int(np.searchsorted(times, guess))
+        return times[index] if times[index] - guess < guess - times[index - 1] else times[index - 1]
 
     def add_sighting(self, now, lane):
         with self.mutex:
@@ -766,103 +860,166 @@ class ChartSync:
                 if len(self.history) < 12:
                     self.history.append(now)
                 return
-            times = self.lane_times[lane]
-            guess = self.song_time(now)
-            index = int(np.searchsorted(times, guess))
-            nearest = times[index] if times[index] - guess < guess - times[index - 1] else times[index - 1]
+            nearest = self._nearest(lane, now)
             if abs(now - self.wall_time(nearest)) > self.tolerance:
                 self.recent.append(False)
+                self._recover(now)
                 return
             self.recent.append(True)
             if self.last_matched[lane] == nearest:
                 return
             self.last_matched[lane] = nearest
-            self.matches.append((float(nearest), now - float(nearest)))
+            match = (float(nearest), now - float(nearest) - self.timing(float(nearest)))
+            self.matches.append(match)
+            self.segment.append((float(nearest), now - float(nearest)))
             self.manual = False
             self.fit()
 
     def fit(self):
-        times = np.array([match[0] for match in self.matches])
-        offsets = np.array([match[1] for match in self.matches])
-        drift = 0.0
-        if len(times) >= 10 and times[-1] - times[0] >= 3:
-            first, second = np.triu_indices(len(times), 1)
-            spacing = times[second] - times[first]
-            usable = spacing > 0.5
-            if usable.any():
-                drift = float(np.clip(np.median((offsets[second] - offsets[first])[usable] / spacing[usable]), -0.01, 0.01))
-        reference = float(times[-1])
-        self.model = (float(np.median(offsets - drift * (times - reference))), drift, reference)
+        if not self.matches:
+            return
+        s = np.array([m[0] for m in self.matches])
+        o = np.array([m[1] for m in self.matches])
+        ref = float(s[-1])
+        # start over at a tempo change once a few notes after it were seen
+        b = bisect.bisect_right(self.breaks, ref) - 1
+        if b >= 0:
+            after = s > self.breaks[b] + 1e-6
+            if after.sum() >= 4:
+                s, o = s[after], o[after]
+        keep = s >= ref - self.WINDOW
+        if keep.sum() < 8:
+            keep[-min(8, s.size):] = True
+        s, o = s[keep], o[keep]
+        w = np.exp(-(ref - s) / self.TAU)
+        center = float(np.median(o[-8:]))
+        ok = np.abs(o - center) <= 0.015
+        if ok.sum() >= 3:
+            s, o, w = s[ok], o[ok], w[ok]
+        slope = 0.0
+        if s.size >= 6 and s[-1] - s[0] >= 1.5:
+            sw = w.sum()
+            ms, mo = (w * s).sum() / sw, (w * o).sum() / sw
+            var = (w * (s - ms) ** 2).sum()
+            if var > 1e-9:
+                slope = float(np.clip((w * (s - ms) * (o - mo)).sum() / var, -self.MAX_SLOPE, self.MAX_SLOPE))
+            offset = mo + slope * (ref - ms)
+        else:
+            offset = float(np.average(o, weights=w))
+        self.model = (float(offset), slope, ref)
+
+    def _recover(self, now):
+        """Several notes in a row don't fit: look for a small shift that fits the latest notes again."""
+        recent = list(self.recent)
+        if len(recent) < 4 or sum(recent[-4:]) > 1:
+            return
+        seen = list(self.sightings)[-8:]
+        if len(seen) < 5:
+            return
+        best = None
+        for shift in np.arange(-0.25, 0.2501, 0.005):
+            hits = 0
+            for t, lane in seen:
+                times = self.lane_times[lane]
+                guess = self.song_time(t - shift)
+                index = int(np.searchsorted(times, guess))
+                d = min(times[index] - guess, guess - times[index - 1])
+                hits += d <= self.tolerance * 0.6
+            if best is None or hits > best[0] or (hits == best[0] and abs(shift) < abs(best[1])):
+                best = (hits, float(shift))
+        if best and best[0] >= max(5, 0.75 * len(seen)) and abs(best[1]) > 0.01:
+            self._new_segment()
+            offset, slope, reference = self.model
+            self.model = (offset + best[1], slope, reference)
+            self.matches.clear()
+            self.recent.clear()
+            self.last_matched = [None] * 5
+            for t, lane in seen:
+                nearest = self._nearest(lane, t)
+                if abs(t - self.wall_time(nearest)) <= self.tolerance and self.last_matched[lane] != nearest:
+                    self.last_matched[lane] = nearest
+                    self.matches.append((float(nearest), t - float(nearest) - self.timing(float(nearest))))
+            self.fit()
+            self.version += 1
 
     def try_lock(self, now):
         with self.mutex:
             if self.locked:
                 return False
             sightings = [sighting for sighting in self.sightings if now - sighting[0] < 8]
-            if len(sightings) < 6 or len(sightings) == self.tried:
+            if len(sightings) < 4 or len(sightings) == self.tried:
                 return False
             self.tried = len(sightings)
 
-            # every way the first few notes seen could line up with the chart
-            candidates = np.unique(np.round(np.concatenate([seen - self.lane_times[lane][1:-1] for seen, lane in sightings[:4]]), 3))
+            candidates = np.unique(np.round(np.concatenate(
+                [seen - (self.lane_times[lane][1:-1] + self._timing_arr(self.lane_times[lane][1:-1])) for seen, lane in sightings[:4]]), 3))
             if not candidates.size:
                 return False
             scores = np.zeros(candidates.size, dtype=np.int32)
             for seen, lane in sightings:
-                times = self.lane_times[lane]
+                walls = self.lane_times[lane] + self._timing_arr(self.lane_times[lane])  # padded at both ends
                 guess = seen - candidates
-                index = np.searchsorted(times, guess)
-                distance = np.minimum(times[index] - guess, guess - times[index - 1])
+                index = np.searchsorted(walls, guess)
+                distance = np.minimum(walls[index] - guess, guess - walls[index - 1])
                 scores += distance <= self.tolerance
 
-            threshold = max(6, 0.6 * len(sightings))
-            # first real note seen, a sighting with two more right after it so a stray false hit doesnt count
+            n = len(sightings)
+            threshold = max(6, 0.6 * n)
             first = next((self.history[index] for index in range(len(self.history) - 2) if self.history[index + 2] - self.history[index] <= 1.5), None)
             choices = []
             if first is not None:
                 first_seen = first - candidates
                 for low, high, closest in self.expect:
-                    # only trust the song start hint if autoplay was on for a bit before the first note, otherwise it was turned on mid song
                     if closest is None and first - self.active_since < 1.5:
                         continue
-                    near = (first_seen >= low) & (first_seen <= high) & (scores >= threshold)
+                    # near a known spot (song start, where it stopped) every note has to fit, then 4 are enough
+                    need = n if n < 6 else threshold
+                    near = (first_seen >= low) & (first_seen <= high) & (scores >= need)
                     if not near.any():
                         continue
-                    near &= scores >= scores[near].max() - 1
+                    near &= scores >= scores[near].max() - (0 if n < 6 else 1)
                     if closest is None:
                         near &= scores == scores[near].max()
-                        index = np.flatnonzero(near)[np.argmax(candidates[near])] # earliest spot
+                        index = np.flatnonzero(near)[np.argmax(candidates[near])]
                     else:
-                        # repeats close to where it stopped could fit too, wait for a few more notes before guessing the closest one
                         index = np.flatnonzero(near)[np.argmin(np.abs(first_seen[near] - closest))]
                         if np.any(near & (np.abs(candidates - candidates[index]) > 0.15)) and len(sightings) < 20:
                             return False
                     choices.append((int(scores[index]), float(candidates[index])))
-            # first hint wins a tie
             best = max(choices, key=lambda choice: choice[0])[1] if choices else None
             if best is None:
+                if n < 6:
+                    return False
                 best_score = int(scores.max())
                 if best_score < threshold:
                     return False
-                # no idea where we are, so only lock when one spot clearly fits better than the rest
                 best = float(candidates[scores == best_score].max())
                 if np.any((scores >= best_score - 1) & (np.abs(candidates - best) > 0.15)):
                     return False
 
             self.locked = True
+            self._new_segment()
             self.model = (best, 0.0, 0.0)
             for seen, lane in sightings:
-                times = self.lane_times[lane]
-                guess = seen - best
-                index = int(np.searchsorted(times, guess))
-                nearest = times[index] if times[index] - guess < guess - times[index - 1] else times[index - 1]
-                if abs(guess - nearest) <= self.tolerance and self.last_matched[lane] != nearest:
+                nearest = self._nearest(lane, seen)
+                if abs(seen - self.wall_time(nearest)) <= self.tolerance and self.last_matched[lane] != nearest:
                     self.last_matched[lane] = nearest
-                    self.matches.append((float(nearest), seen - float(nearest)))
+                    self.matches.append((float(nearest), seen - float(nearest) - self.timing(float(nearest))))
+                    self.segment.append((float(nearest), seen - float(nearest)))
             self.fit()
             self.sightings.clear()
             self.version += 1
             return True
+
+    def _new_segment(self):
+        if len(self.segment) > len(self.best_segment):
+            self.best_segment = self.segment
+        self.segment = []
+
+    def _timing_arr(self, s):
+        if self.timing_s is None:
+            return 0.0
+        return np.interp(s, self.timing_s, self.timing_c)
 
     def check(self, now, active):
         with self.mutex:
@@ -871,20 +1028,58 @@ class ChartSync:
             if self.song_time(now) > self.end + 3:
                 self.reset()
                 return "Song finished"
-            if len(self.recent) >= 10 and sum(self.recent) < 0.5 * len(self.recent):
-                self.unlock(keep_sightings=True)
-                return "Lost sync with the highway"
+            recent = list(self.recent)
+            if len(recent) >= 10 and sum(recent) < 0.5 * len(recent):
+                # the chart and the screen keep disagreeing: give it a few seconds (an outdated part of
+                # the chart, a burst of hit sparkles), then look for the song again close to here
+                if self.misses_since is None:
+                    self.misses_since = now
+                elif now - self.misses_since > 4.0:
+                    here = self.song_time(now)
+                    self.unlock(keep_sightings=True, expect=[(here - 8, here + 4, here)])
+                    return "Lost sync with the highway"
+            else:
+                self.misses_since = None
             quiet_since = max(self.last_sighting, self.active_since)
             if active and not self.manual and now - quiet_since > 1.5:
-                # notes should have come by but nothing was seen, paused or restarted
                 start = self.song_time(quiet_since) + 0.2
                 expected = np.count_nonzero((self.note_times > start) & (self.note_times < self.song_time(now)))
                 if expected >= 6:
-                    # most likely paused, so look for it again around where it stopped
                     stopped = self.song_time(quiet_since)
                     self.unlock(expect=[(stopped - 15, stopped + 5, stopped), self.song_start()])
                     return "No notes seen on the highway"
             return None
+
+    def learned_timing(self, previous = None):
+        """This chart's timing as seen on this play, merged with what was learned before.
+        [(song time, correction)] or None if there wasn't enough to go on."""
+        m = sorted(max(self.segment, self.best_segment, key=len))
+        if len(m) < 60 or m[-1][0] - m[0][0] < 30:
+            return None
+        s = np.array([x[0] for x in m])
+        o = np.array([x[1] for x in m])
+        edges = np.arange(s[0], s[-1] + 2.0, 2.0)
+        pts = []
+        for lo in edges:
+            sel = (s >= lo) & (s < lo + 2.0)
+            if sel.sum() >= 3:
+                pts.append((float(np.median(s[sel])), float(np.median(o[sel]))))
+        if len(pts) < 5:
+            return None
+        ps = np.array([p[0] for p in pts])
+        pc = np.array([p[1] for p in pts])
+        pc -= np.median(pc)  # the constant part is the start time of this play, not the chart
+        if previous and len(previous) >= 2:
+            prev_s = np.array([p[0] for p in previous])
+            prev_c = np.array([p[1] for p in previous])
+            old = np.interp(ps, prev_s, prev_c)
+            old -= np.median(old)
+            pc = 0.5 * pc + 0.5 * old
+        return [(round(float(a), 4), round(float(b), 5)) for a, b in zip(ps, pc)]
+
+    def forget_play(self):
+        """Call after saving what was learned, so the next play starts fresh."""
+        self.segment, self.best_segment = [], []
 
     def drift_ms(self):
         return self.model[1] * 1000

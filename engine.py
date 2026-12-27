@@ -3,6 +3,12 @@
 # Based on Stellite by Jinx (https://github.com/JinxTheCatto/Stellite), AGPL-3.0.
 # Modified 2026-10-17: the detection / timing / input pipeline was rewritten from scratch
 # (note tracking, latency compensated scheduling, sustain (hold) notes, replay tooling).
+# Modified 2026-10-19: lift arrows no longer feed the chart sync.
+# Modified 2026-10-24: the overdrive key goes down on the first overdrive note (Fortnite judges it as that note's hit)
+# and comes up on a lift arrow, never shortly before one (letting go of it counts as a lift).
+# A weak lift arrow first seen near the line is kept when the chart has a note there.
+# Modified 2026-11-01: the overdrive key plays its note alone when another note or lift follows in that lane
+# within 0.25 s (the note's own key would be taken as an early hit on it).
 # This file is part of a covered work and is licensed under the GNU AGPL v3, see LICENSE.
 #
 # Everything in this file is pure Python + numpy + OpenCV so it can be tested off Windows.
@@ -474,6 +480,15 @@ class KeyScheduler:
         self._stop = False
         self._thread = None
         self._last_now = -1e9
+        # one extra key (overdrive) pressed by this same thread, at the quietest moment of its window
+        self.extra = None
+        self.extra_key_ms = 0.040
+        self.extra_lead = 0.0015  # overdrive key this much before the note's key, so the game reads it first
+        # The overdrive key plays the note it lands on. That note's own key, pressed right after, then counts
+        # as an early hit on the next note or lift in that lane if one comes within ~150 ms (always a GOOD).
+        # So in that case the overdrive key plays the note alone (and, for a lift, lets go on it).
+        self.od_follow = 0.25
+        self.od_owned = set()  # lift events the overdrive key's release plays
 
     # ---- planner side ----
     def plan_press(self, lane: int, nid: int, t: float, sustain: bool, x: float, lift: bool = False,
@@ -595,8 +610,119 @@ class KeyScheduler:
                 st.deadline = now + self.hold_timeout
                 self.cv.notify()
 
+    # ---- the overdrive key ----
+    def plan_extra(self, lo: float, hi: float, send, tag=None, shift: float = 0.0):
+        """Press another key (send(True) / send(False)) once, for overdrive: on the first note after the
+        window [lo, hi] (the first overdrive note, at hi), a hair before that note's own key.
+
+        Fortnite counts the overdrive key as a hit on the next note: pressed 30-70 ms before it (anywhere
+        in the gap) that note is judged Good, every time. Pressed on the note, it's a Perfect."""
+        with self.cv:
+            if self.extra is not None and self.extra.get("down"):
+                return False
+            self.extra = {"lo": lo, "hi": max(lo, hi), "send": send, "tag": tag, "shift": shift,
+                          "t": None, "down": False, "up_at": None}
+            self.cv.notify()
+            return True
+
+    def extra_info(self):
+        with self.cv:
+            return None if self.extra is None else dict(self.extra)
+
+    def _extra_note(self, lo, hi):
+        """Time of the note the screen sees at the end of the window (the first overdrive note), or None."""
+        reach = min(0.06, max(0.01, 0.5 * (hi - lo)))
+        best = None
+        for st in self.lanes:
+            for e in st.events:
+                if e.done:
+                    continue
+                d = abs(e.t - hi)
+                if d <= reach and (best is None or d < best[0]):
+                    best = (d, e.t)
+        return None if best is None else best[1]
+
+    def _step_extra(self, now):
+        """Runs at the start of step() (lock held), so on a shared moment the overdrive key goes before
+        the note's key. Returns the next time it needs to run, or None."""
+        ex = self.extra
+        if ex is None:
+            return None
+        if not ex["down"]:
+            if now > ex["hi"] + 0.1:
+                self.extra = None  # missed its window (paused?): drop it
+                return None
+            note = self._extra_note(ex["lo"], ex["hi"])
+            if note is not None:
+                ex["t"] = note + ex["shift"] - self.extra_lead
+                ex["note"] = note
+            elif ex["t"] is None or now < ex["t"] - 0.01:
+                ex["t"] = ex["hi"] + ex["shift"] - self.extra_lead  # the screen hasn't seen it (yet): the chart's time
+            if now >= ex["t"]:
+                ex["down"] = True
+                ex["pressed"] = now
+                ex["up_at"] = now + self.extra_key_ms
+                plays = self._od_takeover(ex) if ex["shift"] == 0 else ""
+                self.trace.append((now, -1, True, "overdrive" + plays))
+                ex["send"](True)
+                return ex["up_at"]
+            return ex["t"]
+        # Letting go of the overdrive key counts as a lift: let go on the next lift arrow (a Perfect on it),
+        # never shortly before one (that lift would be taken early, as a Good)
+        own = ex.get("lift_ev")
+        lift = min((e.t for st in self.lanes for e in st.events
+                    if e.lift and not e.done and e.t >= now - 0.005), default=None)
+        if own is not None and not own.done:
+            ex["up_at"] = max(own.t - self.extra_lead, ex["pressed"] + 0.012)
+            ex["why_up"] = "overdrive-lift"
+        elif lift is not None and lift <= now + 0.3:
+            ex["up_at"] = max(lift - self.extra_lead, ex["pressed"] + 0.012)
+            ex["why_up"] = "overdrive-lift"
+        else:
+            ex["up_at"] = ex["pressed"] + self.extra_key_ms
+            ex["why_up"] = "overdrive"
+        if now >= ex["up_at"]:
+            self.trace.append((now, -1, False, ex["why_up"]))
+            ex["send"](False)
+            self.extra = None
+            return None
+        return ex["up_at"]
+
+    def _od_takeover(self, ex):
+        """At the overdrive press: notes it plays by itself (their own key is not pressed). Returns a note
+        for the trace, e.g. "-plays-2-lift"."""
+        note = ex.get("note")
+        if note is None:
+            return ""
+        out = ""
+        for i, st in enumerate(self.lanes):
+            pend = [e for e in st.events if not e.done]
+            act = [e for e in pend if not e.lift and abs(e.t - note) < 0.004]
+            if len(act) != 1 or act[0].sustain or st.down:
+                continue
+            e = act[0]
+            after = [q for q in pend if q is not e and q.t > e.t]
+            if not after:
+                continue
+            q = min(after, key=lambda q: q.t)
+            if q.t - e.t > self.od_follow:
+                continue  # nothing close behind it in this lane: its own key plays it as usual
+            if q.lift:
+                if ex.get("lift_ev") is not None:
+                    continue
+                ex["lift_ev"] = q  # the overdrive key stays down and lets go on this arrow
+                self.od_owned.add(id(q))
+            e.done, e.t_done = True, e.t
+            out += f"-plays-{i}" + ("-lift" if q.lift else "")
+        return out
+
     def release_all(self):
         with self.cv:
+            self.od_owned.clear()
+            ex = self.extra
+            if ex is not None and ex.get("down"):
+                ex["send"](False)
+            self.extra = None
             acts = []
             for i, st in enumerate(self.lanes):
                 if st.down:
@@ -623,6 +749,7 @@ class KeyScheduler:
         acts = []
         wake = None
         with self.cv:
+            ex_wake = self._step_extra(now)
             for i, st in enumerate(self.lanes):
                 if st.down and st.holding and st.release_at is None and now >= st.deadline:
                     st.release_at = now  # planner stopped updating (capture stalled)
@@ -647,6 +774,10 @@ class KeyScheduler:
                             wake = defer if wake is None else min(wake, defer)
                             break
                     e.done, e.t_done = True, now
+                    if e.lift and id(e) in self.od_owned:
+                        self.od_owned.discard(id(e))  # the overdrive key's release plays this one
+                        self.lifts += 1
+                        continue
                     if e.lift:
                         # only what the screen sees can overrule an arrow (charts can be outdated)
                         screen_says_here = st.screen_end is not None and abs(st.screen_end - e.t) < 0.08
@@ -699,12 +830,15 @@ class KeyScheduler:
                     st.events = [e for e in st.events if not (e.done and now - e.t_done > 0.6)]
                     live = {id(e) for s in self.lanes for e in s.events}
                     self.alias = {k: v for k, v in self.alias.items() if id(v) in live}
+                    self.od_owned &= live
                 nxt_ev = next((e for e in st.events if not e.done), None)
                 nxt = nxt_ev.t if nxt_ev is not None else None
                 if nxt is not None and nxt <= now and not nxt_ev.lift:
                     nxt = max(nxt, st.up_at + self.min_up)  # held back for the key-up gap: wake then
                 pre = None
-                if nxt_ev is not None and nxt_ev.lift:
+                if nxt_ev is not None and nxt_ev.lift and id(nxt_ev) in self.od_owned:
+                    pass  # the overdrive key lets go on it: no pre-press, nothing to hold
+                elif nxt_ev is not None and nxt_ev.lift:
                     linked = nxt_ev.link  # planner: no other note between this arrow and the line
                     if st.sus and (st.trail_long or (st.screen_end is not None and abs(nxt_ev.t - st.screen_end) > 0.08)
                                    or (st.tail_min is not None and st.tail_min - nxt_ev.t > 0.08)):
@@ -728,15 +862,19 @@ class KeyScheduler:
                     else:
                         pre = max(nxt - self.prepress, st.up_at + self.min_up)
                 elif st.down and nxt is not None:
-                    lim = nxt - self.gap
+                    # let go before the next note, but a key that just went down stays down long enough
+                    # for the game to see the press (a 0.5 ms tap could go unseen)
+                    lim = max(nxt - self.gap, st.pressed_at + 0.012)
                     if st.release_at is None or st.release_at > lim:
                         st.release_at = lim
                         st.why = "before-next"
                 for c in (nxt, pre, st.release_at, st.deadline if (st.down and st.holding) else None):
                     if c is not None and (wake is None or c < wake):
                         wake = c
-        if acts:
-            self._emit(acts, now)
+            if acts:
+                self._emit(acts, now)
+            if ex_wake is not None and (wake is None or ex_wake < wake):
+                wake = ex_wake
         return wake
 
     def start(self):
@@ -1041,10 +1179,13 @@ class Planner:
             tr.t_press = float(np.median(tr.ests))
             tr.raw = tr.t_press - self.offset - (self.lift_offset if tr.lift else 0.0)
             moved = tr.obs[-1][2] - tr.obs[0][2]
-            if tr.lift and tr.smax < self.lift_strong and tr.obs[0][2] > geo.press_y - self.lift_lead:
+            if (tr.lift and tr.smax < self.lift_strong and tr.obs[0][2] > geo.press_y - self.lift_lead
+                    and not (self.assist is not None and self.assist.confirms(lane, tr.raw))):
                 continue  # weak arrow match that only appeared near the line: hit sparkles, not an arrow
-            if (self.assist is not None and not tr.sighted and len(tr.ests) >= 4 and tr.hits >= self.min_hits
-                    and moved >= 2.0 and tr.raw - t < 0.3):
+                # (unless the chart has a note right there: then it's a real arrow the screen saw late)
+            if (self.assist is not None and not tr.sighted and not tr.lift and len(tr.ests) >= 4
+                    and tr.hits >= self.min_hits and moved >= 2.0 and tr.raw - t < 0.3):
+                # lift arrows are left out: fnfpaths charts from before the lift rework don't have them
                 tr.sighted = True
                 self.assist.sighting(tr.raw, lane)  # keeps the chart lined up with the screen
             if tr.hits >= self.min_hits and moved >= 2.0 and tr.t_press > t - 0.07:

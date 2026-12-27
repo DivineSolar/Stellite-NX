@@ -1,4 +1,6 @@
 # Stellite NX - chart assist
+# Modified 2026-10-24: overdrive goes off on the first overdrive note itself (see KeyScheduler.plan_extra);
+# a weak, late lift arrow counts when the chart has a note there (confirms).
 # Based on Stellite v2 by Jinx (AGPL-3.0). Chart reading and sync (charts.py) come from Stellite v2,
 # which bases them on Festival OD Coach by Aknownthreat (GPL-3.0). Song charts from fnfpaths.
 #
@@ -79,6 +81,16 @@ class ChartAssist:
                     best = (j, d)
         return None if best is None else best[0]
 
+    def confirms(self, lane: int, t_cross: float, tol: float = 0.03) -> bool:
+        """Is there a chart note, not yet taken by another screen note, in this lane at t_cross?
+        Used to keep lift arrows the screen only made out weakly, right before the line."""
+        self._fresh()
+        if not self.healthy():
+            return False
+        j = self._nearest(lane, t_cross)
+        return (j is not None and (lane, j) not in self.claimed
+                and abs(self.sync.wall_time(self.lane_t[lane][j]) - t_cross) <= tol)
+
     def match(self, lane: int, t_cross: float):
         """Chart note under a screen note: (chart note id, sustain end wall time or None)."""
         self._fresh()
@@ -129,6 +141,26 @@ class ChartAssist:
             if i not in self.overdrive_done and press <= s < press + 0.1:
                 self.overdrive_done.add(i)
                 return i
+        return None
+
+    def overdrive_window(self, now: float, offset: float, lookahead: float = 0.25):
+        """The next overdrive activation coming up within `lookahead` seconds: (index, first wall time it
+        may go off, last wall time), or None. Between the note before and the first overdrive note."""
+        if not self.sync.locked:
+            return None
+        s = self.sync.song_time(now - offset)
+        # the song went back (replayed, restarted, re-synced earlier on): activations ahead are due again
+        last = getattr(self, "_od_last_s", None)
+        if last is not None and s < last - 2.0:
+            self.overdrive_done = {i for i in self.overdrive_done if self.chart["overdrive"][i][0] < s}
+        self._od_last_s = s
+        for i, (press, lo, hi) in enumerate(self.chart["overdrive"]):
+            if i in self.overdrive_done or hi < s:
+                continue
+            if lo - s <= lookahead:
+                self.overdrive_done.add(i)
+                return i, self.sync.wall_time(lo) + offset, self.sync.wall_time(hi) + offset
+            break
         return None
 
     def reset_song_state(self):

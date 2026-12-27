@@ -12,6 +12,17 @@ Licensed under the **GNU Affero General Public License v3** (see `LICENSE`), lik
 > **Like the original, this project is for educational purposes only.** Using an autoplayer in Fortnite can break
 > Epic Games' rules and get an account banned. If you use it, that risk is yours.
 
+## Two engines, one player
+- **The screen engine** reads the highway live and presses every note itself: taps, holds and lift (diamond) notes.
+  It needs no chart, so it works on any song, on 4 lanes, and on songs fnfpaths doesn't have yet.
+- **The chart engine** loads the song's chart from fnfpaths (picked automatically from the screen) and lines it up
+  with what the screen sees. While the two agree, it lets go of holds exactly on time and presses any note the screen
+  missed.
+- **When the chart fails** (wrong or outdated chart, song not on fnfpaths, lost sync), the screen engine simply keeps
+  playing on its own, and the chart lines itself up again when it can. A bad chart never takes over.
+
+More detail is under [How it plays](#how-it-plays).
+
 ## Download and run
 - **Stellite-NX-…-windows.zip**: unzip it and run `Stellite.exe`. No Python needed. It needs Windows 10 or 11.
   Windows SmartScreen or antivirus may warn about it, because the exe isn't signed and it sends key presses
@@ -62,6 +73,10 @@ fnfpaths charts can be outdated in places (some songs changed with the lift note
 screen disagree, the screen wins: lift arrows always come from the screen, and a sustain in the chart only counts
 when the screen also sees a trail. If the chart stops matching, Stellite keeps playing from the screen and lines the
 chart up again by itself.
+
+The chart follows the song note by note (fnfpaths' tempos are rounded, so charts drift slightly) and Stellite learns
+each chart's exact timing while you play. The next time you play that song it lines up tightly from the first note;
+the feed says "timing learned from N plays" when it loads.
 
 ## Setup
 1. Python 3.10+.
